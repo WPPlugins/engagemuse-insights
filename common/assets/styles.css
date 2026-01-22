@@ -1,0 +1,8 @@
+@import url('https://fonts.googleapis.com/css2?family=Parkinsans:wght@400..800&display=swap');
+.engagemuse-root {
+    font-family: "Parkinsans", sans-serif;
+    font-weight: 400;
+    b,strong, h2 {
+        font-weight: 800;
+    }
+}

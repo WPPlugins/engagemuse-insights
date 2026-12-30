@@ -49,7 +49,9 @@ include_once 'table_actions/csv.php';
 Mods::instance()->add_registry(CSV::instance());
 include_once 'llmconfig/llmconfig.php';
 Mods::instance()->add_registry(LLMConfig::instance());
-if (file_exists('devpage/devpage.php')):
-    include_once 'devpage/devpage.php';
+// dev only: devpage.php isn't in the release zip. An absolute path: file_exists() resolves a
+// relative one from the working directory, not this folder
+if (file_exists(__DIR__ . '/devpage/devpage.php')):
+    include_once __DIR__ . '/devpage/devpage.php';
     Mods::instance()->add_registry(DevPage::instance());
 endif;

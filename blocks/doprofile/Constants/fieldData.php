@@ -23,10 +23,11 @@ ob_start();
             'Analyze to generate an Audience Profile.',
             'engagemuse-insights',
         ); ?>",
-        "successToast": "<?php esc_html_e('Audience Profile ready.', 'engagemuse-insights'); ?>"
+        "successToast": "<?php esc_html_e('Audience Profile ready.', 'engagemuse-insights'); ?>",
+        "infoButtonLabel": "<?php esc_html_e('Explanation', 'engagemuse-insights'); ?>"
     }
 }
 <?php
-$EngageMuseInsightsJSON = ob_get_contents();
+$bushww_engagemuse_json = ob_get_contents();
 ob_end_clean();
-return $EngageMuseInsightsJSON;
+return $bushww_engagemuse_json;

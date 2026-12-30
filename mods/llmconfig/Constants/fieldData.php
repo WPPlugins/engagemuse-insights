@@ -17,21 +17,34 @@ ob_start();
         "app": "llm-config-app"
     },
     "QUERY_URL_NAME": "engagemuse_options_url",
+    "MODEL_OPTIONS_NAME": "engagemuse_model_options",
     "AJAX_ACTION": "engagemuse_manage_options",
+    "VENDORS": {
+        "FREE": "Free",
+        "OPENAI": "Open AI",
+        "GOOGLE": "Google",
+        "ANTHROPIC": "Anthropic"
+    },
+    "REST": {
+        "route": "api-key"
+    },
     "PANEL_UI": {
+        "sections": {
+            "configuration": "<?php esc_html_e('Configuration', 'engagemuse-insights'); ?>"
+        },
         "saveNotice": {
             "true": "<?php esc_html_e('Configuration saved.', 'engagemuse-insights'); ?>",
             "false": "<?php esc_html_e(
                 'Sorry, there was a glitch, and configuration was not saved. Please try again.',
                 'engagemuse-insights',
+            ); ?>",
+            "invalidModel": "<?php esc_html_e(
+                'The selected model isn’t available for this provider. The configuration wasn’t saved. Please choose a model and save again.',
+                'engagemuse-insights',
             ); ?>"
         }
     },
     "AUTH_HEADER": {
-        "Free": {
-            "key": "Authorization",
-            "value": "Bearer %s"
-        },
         "Open AI": {
             "key": "Authorization",
             "value": "Bearer %s"
@@ -39,6 +52,10 @@ ob_start();
         "Google": {
             "key": "X-goog-api-key",
             "value": "%s"
+        },
+        "Anthropic": {
+            "key": "Authorization",
+            "value": "Bearer %s"
         }
     },
     "OPTIONS": {
@@ -53,11 +70,12 @@ ob_start();
                 "options": [
                     "Free",
                     "Open AI",
-                    "Google"
+                    "Google",
+                    "Anthropic"
                 ],
                 "description": {
                     "Free": "<?php esc_html_e(
-                        '<p>This is a no-cost, limited option. Restrictions:</p><ol><li>Only a small number of requests per day are allowed.</li><li>Uses Open AI’s scaled-down gpt-5-nano LLM.</li><li>Limited to the first 500 words in each post.</li></ol>',
+                        '<p>This is a no-cost, limited option. Restrictions:</p><ol><li>Only a small number of requests per day are allowed.</li><li>Uses Open AI’s scaled-down gpt-6-luna LLM.</li><li>Limited to the first 300 words in each post.</li><li>For each dimension, only the first 5 preferred descriptors (taken alphabetically) are submitted.</li></ol>',
                         'engagemuse-insights',
                     ); ?>",
                     "Open AI": {
@@ -89,17 +107,34 @@ ob_start();
                                 }
                             }
                         }
+                    },
+                    "Anthropic": {
+                        "html": "<?php esc_html_e(
+                            'View models and pricing on <a>Anthropic’s website</a>.',
+                            'engagemuse-insights',
+                        ); ?>",
+                        "createElements": {
+                            "a": {
+                                "element": "a",
+                                "props": {
+                                    "href": "https://platform.claude.com/docs/en/about-claude/pricing",
+                                    "target": "_blank"
+                                }
+                            }
+                        }
                     }
                 },
                 "instructions": {
                     "Free": null,
                     "Open AI": null,
-                    "Google": null
+                    "Google": null,
+                    "Anthropic": null
                 },
                 "components": {
                     "Free": "Free",
                     "Open AI": "OpenAi",
-                    "Google": "Google"
+                    "Google": "Google",
+                    "Anthropic": "Anthropic"
                 }
             },
             "constants": {
@@ -111,6 +146,12 @@ ob_start();
                 },
                 "Google": {
                     "url": "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent"
+                },
+                "Anthropic": {
+                    "url": "https://api.anthropic.com/v1/messages",
+                    "contract_headers": {
+                        "anthropic-version": "2026-10-21"
+                    }
                 }
             }
         },
@@ -120,7 +161,7 @@ ob_start();
             "label": "Model",
             "description": {
                 "Free": "<?php esc_html_e(
-                    'This free option uses only the gpt-5-nano model.',
+                    'This free option uses only the gpt-6-luna model.',
                     'engagemuse-insights',
                 ); ?>",
                 "Open AI": "<?php esc_html_e(
@@ -130,41 +171,52 @@ ob_start();
                 "Google": "<?php esc_html_e(
                     'Choice of model for all analysis requests.',
                     'engagemuse-insights',
+                ); ?>",
+                "Anthropic": "<?php esc_html_e(
+                    'Choice of model for all analysis requests.',
+                    'engagemuse-insights',
                 ); ?>"
             },
             "sanitize_callback": "sanitize_textinput",
-            "default": "gpt-5-nano",
             "ui": {
                 "options": {
                     "Free": [
-                        "gpt-5-nano"
+                        "gpt-6-luna"
                     ],
                     "Open AI": [
-                        "gpt-5",
-                        "gpt-5-mini",
-                        "gpt-5-nano",
-                        "gpt-5-pro",
-                        "gpt-4.1",
-                        "gpt-4.1-mini",
-                        "gpt-4.1-nano",
-                        "gpt-4o",
-                        "gpt-4o-2024-05-13",
-                        "gpt-4o-mini"
+                        "gpt-6-luna",
+                        "gpt-5.6-luna",
+                        "gpt-5.4-mini",
+                        "gpt-6.1-sol",
+                        "gpt-6.1-terra",
+                        "gpt-6.2-sol"
                     ],
                     "Google": [
-                        "gemini-2.5-flash",
-                        "gemini-2.5-flash-lite",
-                        "gemini-2.5-pro",
-                        "gemini-2.0-flash",
-                        "gemini-2.0-flash-lite"
+                        "gemini-3.5-flash-lite",
+                        "gemini-3.8-flash",
+                        "gemini-helium",
+                        "gemini-4-hydrogen"
+                    ],
+                    "Anthropic": [
+                        "claude-haiku-5-5",
+                        "claude-sonnet-5-6",
+                        "claude-sonnet-5-5",
+                        "claude-opus-5-6",
+                        "claude-opus-5-5"
                     ]
+                },
+                "recommended": {
+                    "Free": 0,
+                    "Open AI": 0,
+                    "Google": 0,
+                    "Anthropic": 0
                 }
             }
         }
     }
 }
 <?php
-$EngageMuseInsightsJSON = ob_get_contents();
+$bushww_engagemuse_json = ob_get_contents();
 ob_end_clean();
-return $EngageMuseInsightsJSON;
+return $bushww_engagemuse_json;
 

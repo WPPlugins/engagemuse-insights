@@ -106,27 +106,21 @@ class TableActions extends \Bushww\EngageMuse\Common\SingletonAbstract
         $mainActionsTable = new ActionsTable();
         $mainActionsTable->prepare_items();
 
-        $filtered = [];
-
-        if (
-            wp_verify_nonce(
-                sanitize_text_field(wp_unslash($_GET[self::NONCENAME] ?? '')),
-                $this->nonceval,
-            )
-        ):
-            $filtered = [
-                $FILTERS['exists']['name'] => sanitize_text_field(
-                    wp_unslash($_GET[$FILTERS['exists']['name']] ?? null),
-                ),
-                $FILTERS['categories']['name'] => sanitize_text_field(
-                    wp_unslash($_GET[$FILTERS['categories']['name']] ?? null),
-                ),
-                $FILTERS['tags']['name'] => sanitize_text_field(
-                    wp_unslash($_GET[$FILTERS['tags']['name']] ?? null),
-                ),
-                's' => sanitize_text_field(wp_unslash($_GET['s'] ?? null)),
-            ];
-        endif;
+        // the filters only choose which posts are listed, so they need no nonce
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended
+        $filtered = [
+            $FILTERS['exists']['name'] => sanitize_text_field(
+                wp_unslash($_GET[$FILTERS['exists']['name']] ?? ''),
+            ),
+            $FILTERS['categories']['name'] => sanitize_text_field(
+                wp_unslash($_GET[$FILTERS['categories']['name']] ?? ''),
+            ),
+            $FILTERS['tags']['name'] => sanitize_text_field(
+                wp_unslash($_GET[$FILTERS['tags']['name']] ?? ''),
+            ),
+            's' => sanitize_text_field(wp_unslash($_GET['s'] ?? '')),
+        ];
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended
         ?>
         <div class="wrap <?php echo esc_attr(\Bushww\EngageMuse\Common\ROOT_CLASSNAME); ?>">
             <h1><?php echo esc_html($this->fieldData['PAGE_TITLE']); ?></h1>
@@ -135,12 +129,6 @@ class TableActions extends \Bushww\EngageMuse\Common\SingletonAbstract
                     <input type="hidden" name="page" value="<?php echo esc_attr(
                         $this->fieldData['SLUG'],
                     ); ?>" />
-                    <?php wp_nonce_field(
-                        esc_html($this->nonceval),
-                        esc_html(self::NONCENAME),
-                        false,
-                        true,
-                    ); ?>
                     <section id="<?php echo esc_attr(
                         $this->fieldData['UI']['ids']['filters'],
                     ); ?>" class="<?php echo esc_attr($classNames['StyledSection']); ?>">

@@ -102,11 +102,66 @@ class Settings extends \Bushww\EngageMuse\Common\SingletonAbstract
         wp_enqueue_style($this->assetName);
     }
 
+    /**
+     * Cleans the dimensions payload: an array of
+     * { name, submit_preferred_only, display_preferred_only, confidence_threshold, preferred: [names] }.
+     * Blank names are dropped and duplicate names (ignoring case) merged, keeping the first.
+     * Fields missing from an entry stay missing, so the save leaves them unchanged.
+     *
+     * @param mixed $criteria
+     * @return array of dimension entries; empty when nothing usable was sent
+     */
     public function sanitize_criteria($criteria)
     {
-        return array_map(function ($criterion) {
-            return sanitize_text_field($criterion);
-        }, $criteria);
+        if (!is_array($criteria)):
+            return [];
+        endif;
+        $sanitized = [];
+        foreach (array_values($criteria) as $entry):
+            if (!is_array($entry)):
+                continue;
+            endif;
+            $name = $this->sanitize_name($entry['name'] ?? '');
+            $lower = strtolower($name);
+            if (!strlen($name) || isset($sanitized[$lower])):
+                continue;
+            endif;
+            $dimension = ['name' => $name];
+            // a saved dimension's ID: it may have been renamed since the page loaded
+            $term_id = is_scalar($entry['term_id'] ?? null) ? intval($entry['term_id']) : 0;
+            if ($term_id > 0):
+                $dimension['term_id'] = $term_id;
+            endif;
+            foreach (['submit_preferred_only', 'display_preferred_only'] as $flag):
+                if (array_key_exists($flag, $entry)):
+                    $dimension[$flag] = rest_sanitize_boolean($entry[$flag]);
+                endif;
+            endforeach;
+            if (array_key_exists('confidence_threshold', $entry)):
+                $dimension[
+                    'confidence_threshold'
+                ] = \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()->sanitize_confidence_threshold(
+                    $entry['confidence_threshold'],
+                );
+            endif;
+            if (array_key_exists('preferred', $entry)):
+                $preferred = [];
+                foreach ((array) $entry['preferred'] as $descriptor):
+                    $descriptor = $this->sanitize_name($descriptor);
+                    if (strlen($descriptor)):
+                        $preferred[strtolower($descriptor)] ??= $descriptor;
+                    endif;
+                endforeach;
+                $dimension['preferred'] = array_values($preferred);
+            endif;
+            $sanitized[$lower] = $dimension;
+        endforeach;
+        return array_values($sanitized);
+    }
+
+    private function sanitize_name($name)
+    {
+        return is_scalar($name) ? trim(sanitize_text_field((string) $name)) : '';
     }
 
     public function sanitize_wordlimit($limit)
@@ -125,7 +180,7 @@ class Settings extends \Bushww\EngageMuse\Common\SingletonAbstract
         register_rest_route("{$REST['namespace']}/{$REST['version']}", $REST['route'], [
             [
                 'methods' => \WP_REST_Server::READABLE,
-                'callback' => [$this, 'read_settings'],
+                'callback' => [$this, 'rest_read'],
                 'permission_callback' => [$this, 'rest_permission_callback'],
                 'show_in_index' => false,
             ],
@@ -160,16 +215,48 @@ class Settings extends \Bushww\EngageMuse\Common\SingletonAbstract
         endforeach;
         return $settings;
     }
+    /**
+     * REST read: the config-table options plus the dimensions from the taxonomy: the selected
+     * ones, and the others (read-only) so a dimension selected again recalls its saved values
+     */
+    public function rest_read()
+    {
+        $DIMENSIONS = $this->fieldData['DIMENSIONS'];
+        $management = \Bushww\EngageMuse\CPT\AudienceDimensions\Management::instance();
+        $settings = $this->read_settings();
+        $settings[$DIMENSIONS['slug']] = $management->get_dimension_settings(true);
+        $settings[$DIMENSIONS['available_slug']] = $management->get_dimension_settings(false);
+        return $settings;
+    }
+
     public function rest_update($req)
     {
         $settings = $req->get_params();
+        $ERRORS = $this->fieldData['ERRORS'];
+        $DIMENSIONS = $this->fieldData['DIMENSIONS'];
         if (
             !\wp_verify_nonce(
-                \sanitize_text_field(\wp_unslash($settings[$this->fieldData['NONCENAME']])),
+                \sanitize_text_field(\wp_unslash($settings[$this->fieldData['NONCENAME']] ?? '')),
                 $this->nonceval,
             )
         ):
-            wp_send_json_error('Could not confirm request validity.', 403);
+            return $this->rest_error('invalid_nonce', $ERRORS['invalid_nonce'], 403);
+        endif;
+
+        // validate before writing anything, so a refused request changes nothing
+        $dimensions = null;
+        if (array_key_exists($DIMENSIONS['slug'], $settings)):
+            $dimensions = $this->sanitize_criteria($settings[$DIMENSIONS['slug']]);
+            if (!count($dimensions)):
+                return $this->rest_error(
+                    'dimensions_required',
+                    $ERRORS['dimensions_required'],
+                    400,
+                );
+            endif;
+            if (count($dimensions) > intval($DIMENSIONS['ui']['limit'])):
+                return $this->rest_error('dimensions_limit', $ERRORS['dimensions_limit'], 400);
+            endif;
         endif;
 
         foreach ($this->fieldData['OPTIONS'] as $key => $defs):
@@ -183,14 +270,30 @@ class Settings extends \Bushww\EngageMuse\Common\SingletonAbstract
                 $slug,
                 maybe_serialize(call_user_func($sanitizer, $settings[$slug])),
             );
-            if (!$res):
-                wp_send_json_error('Failed to update settings: ' . $slug, 500);
-            elseif (is_wp_error($res)):
-                wp_send_json_error($res, 500);
+            if (!$res || is_wp_error($res)):
+                return $this->rest_error('option_save_failed', $ERRORS['option_save_failed'], 500);
             endif;
         endforeach;
 
-        wp_send_json_success();
+        if (
+            !is_null($dimensions) &&
+            !\Bushww\EngageMuse\CPT\AudienceDimensions\Management::instance()->save_dimensions(
+                $dimensions,
+            )
+        ):
+            return $this->rest_error(
+                'dimensions_save_failed',
+                $ERRORS['dimensions_save_failed'],
+                500,
+            );
+        endif;
+
+        return ['success' => true];
+    }
+
+    private function rest_error($code, $message, $status)
+    {
+        return new \WP_Error(HOOK_PREFIX . $code, $message, ['status' => $status]);
     }
 
     private function decode_entities($value)

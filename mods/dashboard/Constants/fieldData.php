@@ -38,6 +38,6 @@ ob_start();
     }
 }
 <?php
-$EngageMuseInsightsJSON = ob_get_contents();
+$bushww_engagemuse_json = ob_get_contents();
 ob_end_clean();
-return $EngageMuseInsightsJSON;
+return $bushww_engagemuse_json;

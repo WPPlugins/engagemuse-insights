@@ -9,13 +9,13 @@ if (!defined('ABSPATH')) {
 require_once 'singleton_abstract.php';
 require_once 'registry_abstract.php';
 
-$EngageMuseInsightsJSON = json_decode(
+$bushww_engagemuse_json = json_decode(
     file_get_contents(plugin_dir_path(__FILE__) . 'Constants/fieldData.json', false),
     true,
 );
 
-define(__NAMESPACE__ . '\HOOK_PREFIX', $EngageMuseInsightsJSON['HOOK_PREFIX']);
-define(__NAMESPACE__ . '\ROOT_CLASSNAME', $EngageMuseInsightsJSON['ROOT_CLASSNAME']);
+define(__NAMESPACE__ . '\HOOK_PREFIX', $bushww_engagemuse_json['HOOK_PREFIX']);
+define(__NAMESPACE__ . '\ROOT_CLASSNAME', $bushww_engagemuse_json['ROOT_CLASSNAME']);
 
 /**
  * getBuildPathUrl

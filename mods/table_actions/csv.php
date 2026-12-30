@@ -74,9 +74,8 @@ class CSV extends \Bushww\EngageMuse\Common\SingletonAbstract
     {
         global $pagenow;
         $_CSV = TableActions::instance()->fieldData['CSV'];
-        $_TAXONOMY = \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()->fieldData[
-            'TAXONOMY'
-        ];
+        $_CPT = \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()->fieldData;
+        $_TAXONOMY = $_CPT['TAXONOMY'];
         if (
             $pagenow !== 'admin.php' ||
             sanitize_text_field(
@@ -95,7 +94,7 @@ class CSV extends \Bushww\EngageMuse\Common\SingletonAbstract
 
         $posts = $q->get_posts();
         if (is_wp_error($posts)):
-            $this->error_message = $posts->get_message();
+            $this->error_message = $posts->get_error_message();
             return;
         endif;
 
@@ -126,6 +125,8 @@ class CSV extends \Bushww\EngageMuse\Common\SingletonAbstract
                 $_CSV['headers']['dimension'],
                 $_CSV['headers']['descriptor'],
                 $_CSV['headers']['confidence'],
+                // last, so filters that read columns by position keep working
+                $_CSV['headers']['preferred'],
             ],
         );
 
@@ -159,6 +160,10 @@ class CSV extends \Bushww\EngageMuse\Common\SingletonAbstract
                         continue;
                     }
                     $confidence = $confidences["_{$term->term_id}"] ?? self::EMPTY_INDICATOR;
+                    // names are stored HTML-escaped (`&amp;`); the CSV is plain text
+                    $dimension_name = wp_specialchars_decode($parent->name, ENT_QUOTES);
+                    $descriptor_name = wp_specialchars_decode($term->name, ENT_QUOTES);
+                    $preferred = $this->preferred_value($term, $descriptor_name, $_CPT);
 
                     /**
                      * Filters the column values for each row in output CSV file,
@@ -176,9 +181,10 @@ class CSV extends \Bushww\EngageMuse\Common\SingletonAbstract
                             $rowdata['created'],
                             $rowdata['modified'],
                             $rowdata['status'],
-                            $parent->name,
-                            $term->name,
+                            $dimension_name,
+                            $descriptor_name,
                             $confidence,
+                            $preferred,
                         ],
                     );
                     fputcsv($output, $row);
@@ -202,6 +208,7 @@ class CSV extends \Bushww\EngageMuse\Common\SingletonAbstract
                         self::EMPTY_INDICATOR,
                         self::EMPTY_INDICATOR,
                         self::EMPTY_INDICATOR,
+                        self::EMPTY_INDICATOR,
                     ]);
                 fputcsv($output, $row);
             endif;
@@ -212,6 +219,21 @@ class CSV extends \Bushww\EngageMuse\Common\SingletonAbstract
         fclose($output);
 
         die();
+    }
+
+    /**
+     * The Preferred column: Yes or No, or the empty indicator for `indeterminate`,
+     * which is never preferred or proposed
+     */
+    protected function preferred_value($term, $descriptor_name, $cpt_field_data)
+    {
+        if (strtolower(trim($descriptor_name)) === $cpt_field_data['INDETERMINATE']):
+            return self::EMPTY_INDICATOR;
+        endif;
+        $values = TableActions::instance()->fieldData['CSV']['values'];
+        return get_term_meta(intval($term->term_id), $cpt_field_data['META_PREFERRED']['key'], true)
+            ? $values['yes']
+            : $values['no'];
     }
 
     public function null_page()

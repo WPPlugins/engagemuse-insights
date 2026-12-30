@@ -63,43 +63,35 @@ class ActionsTable extends \WP_List_Table
     }
     public function column_post_title($item)
     {
-        $TAXONOMY = \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()->fieldData[
-            'TAXONOMY'
-        ];
         $TABLE = $this->fieldData['TABLE'];
+        // the title is kept raw in prepare_items and escaped where it's printed
+        $title = $item['post_title'];
 
         $actions = [
             'edit' => sprintf(
-                '<a href="%s"aria-label="%s">%s</a>',
-                add_query_arg(
-                    [
-                        'action' => 'edit',
-                        'post' => $item['ID'],
-                    ],
-                    admin_url('post.php'),
+                '<a href="%s" aria-label="%s">%s</a>',
+                esc_url(
+                    add_query_arg(
+                        [
+                            'action' => 'edit',
+                            'post' => $item['ID'],
+                        ],
+                        admin_url('post.php'),
+                    ),
                 ),
-                esc_attr($TABLE['links']['edit'] . ' ' . $item['post_title']),
-                $TABLE['links']['edit'],
+                esc_attr(sprintf($TABLE['ariaLabels']['edit'], $title)),
+                esc_html($TABLE['links']['edit']),
             ),
             'view' => sprintf(
                 '<a href="%s" rel="bookmark" aria-label="%s">%s</a>',
-                get_permalink($item['ID']),
-                esc_attr($TABLE['links']['view'] . ' ' . $item['post_title']),
-                $TABLE['links']['view'],
+                esc_url(get_permalink($item['ID'])),
+                esc_attr(sprintf($TABLE['ariaLabels']['view'], $title)),
+                esc_html($TABLE['links']['view']),
             ),
         ];
-        if (count($item[$TAXONOMY])):
-            $actions['explanation'] = sprintf(
-                '<button type="button" data-postid="%s" class="button-link %s" aria-label="%s">%s</a>',
-                $item['ID'],
-                $TABLE['classNames']['explanation'],
-                esc_attr($TABLE['links']['explanation'] . ' for ' . $item['post_title']),
-                $TABLE['links']['explanation'],
-            );
-        endif;
         return sprintf(
             '%1$s %2$s',
-            "<strong>{$item['post_title']}</strong>",
+            '<strong>' . esc_html($title) . '</strong>',
             $this->row_actions($actions),
         );
     }
@@ -124,6 +116,8 @@ class ActionsTable extends \WP_List_Table
             'posts_per_page' => $QUERY['per_page'],
             'post_type' => 'post',
             'post_status' => $QUERY['statuses'],
+            // the ID keeps posts with the same date in a fixed order from page to page
+            'orderby' => ['date' => 'DESC', 'ID' => 'DESC'],
         ];
         $q_args = [$FILTERS['exists']['name'], 'paged', 's', 'cat', 'tag_id'];
 
@@ -136,33 +130,16 @@ class ActionsTable extends \WP_List_Table
             switch ($arg):
                 case $FILTERS['exists']['name']:
                     if (is_numeric($val)):
-                        $query_part = [
-                            'tax_query' => [
-                                [
-                                    'taxonomy' => $TAXONOMY,
-                                    'terms' => intval($val),
-                                ],
-                            ],
-                        ];
+                        $clause = ['terms' => intval($val)];
                     elseif (strpos($val, ',')):
-                        $query_part = [
-                            'tax_query' => [
-                                [
-                                    'taxonomy' => $TAXONOMY,
-                                    'terms' => array_map('intval', explode(',', $val)),
-                                ],
-                            ],
-                        ];
+                        $clause = ['terms' => array_map('intval', explode(',', $val))];
                     else:
-                        $query_part = [
-                            'tax_query' => [
-                                [
-                                    'taxonomy' => $TAXONOMY,
-                                    'operator' => $val,
-                                ],
-                            ],
-                        ];
+                        $clause = ['operator' => $val];
                     endif;
+                    $query_part = [
+                        // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_tax_query -- the Posts page's dimension filter: admin only, 10 posts a page
+                        'tax_query' => [['taxonomy' => $TAXONOMY] + $clause],
+                    ];
                     break;
                 default:
                     $query_part = [
@@ -187,16 +164,9 @@ class ActionsTable extends \WP_List_Table
             [], // sortable
         ];
 
-        if (
-            wp_verify_nonce(
-                sanitize_text_field(wp_unslash($_GET[TableActions::NONCENAME] ?? '')),
-                TableActions::instance()->nonceval,
-            )
-        ):
-            $assembled_query = $this->get_dimension_list_query($_GET);
-        else:
-            $assembled_query = $this->get_dimension_list_query([]);
-        endif;
+        // paging, filters and search only choose which posts are listed, so they need no nonce
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+        $assembled_query = $this->get_dimension_list_query($_GET);
 
         $this->activeQuery = new \WP_Query($assembled_query);
 
@@ -204,7 +174,7 @@ class ActionsTable extends \WP_List_Table
         foreach ((array) $this->activeQuery->get_posts() as $post):
             $this->items[] = [
                 'ID' => intval($post->ID),
-                'post_title' => esc_html($post->post_title),
+                'post_title' => $post->post_title,
                 'post_status' => ucfirst(esc_html($post->post_status)),
                 $TAXONOMY => array_map(function ($term) {
                     return $term->term_id;

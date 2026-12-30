@@ -11,19 +11,24 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
     protected static $_instance = null;
     private $key = null;
     private $has_key = false;
+    // null until a stored key has been opened (or found missing) in this request
+    private $key_unreadable = null;
     public $fieldData = null;
-    public $saltSecure = false;
     const TABLE_NAME = 'engagemuse_config';
     const CACHE_EXPIRY = 14400; // 4 hours
+    // HKDF context for the API key's encryption key; changing it makes stored keys unreadable
+    const KDF_INFO = 'engagemuse-insights api key';
+    // length of the random per-install salt (bytes)
+    const KEY_SALT_BYTES = 32;
+    // developer notice (WP_DEBUG) for a declined query; not in fieldData, which uses translation
+    // functions and can't load before init, when queries already run
+    const DECLINED_QUERY_NOTICE = 'EngageMuse Insights declined this query: only the plugin itself may use its %s table. The query was not run.';
 
     public function __construct()
     {
         add_action('init', [$this, 'initialize_assets'], 4);
-        $this->saltSecure =
-            defined(AUTH_SALT) &&
-            defined(NONCE_SALT) &&
-            stripos(AUTH_SALT, 'unique') === false &&
-            stripos(NONCE_SALT, 'unique') === false;
+        // before anything reads the config (8 and later)
+        add_action('init', [$this, 'maybe_create'], 5);
         add_filter('query', [$this, 'strip_table_from_query'], 50);
     }
 
@@ -36,7 +41,16 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
             include plugin_dir_path(__FILE__) . 'Constants/fieldData.php',
             true,
         );
-        $this->fieldData['TABLE']['name'] = self::TABLE_NAME;
+    }
+
+    /**
+     * The current site's table: TABLE_NAME with the site's table prefix. Read on each call,
+     * since switch_to_blog() changes the prefix.
+     */
+    public function table_name()
+    {
+        global $wpdb;
+        return $wpdb->prefix . self::TABLE_NAME;
     }
 
     protected function create()
@@ -48,7 +62,7 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
 
         $query = sprintf(
             'CREATE TABLE IF NOT EXISTS `%s` ( %s ) %s',
-            esc_sql($TABLE['name']),
+            esc_sql($this->table_name()),
             implode(
                 ',',
                 array_map(function ($ob) {
@@ -69,30 +83,61 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
         return $result ? true : new \WP_Error('db_create', 'Database table creation failed.');
     }
 
-    protected function drop()
+    /**
+     * Drops the current site's table (uninstall). As the table's own query, it passes the query
+     * filter. IF EXISTS: a network site that never loaded the plugin has no table. Flushes the
+     * table's cache group, so a persistent object cache can't serve its old values after a
+     * reinstall.
+     */
+    public function drop()
     {
         global $wpdb;
-        $TABLE = $this->fieldData['TABLE'];
-        $name = esc_sql($TABLE['name']);
-        $query = "DROP TABLE {$name}";
+        $name = esc_sql($this->table_name());
+        $query = "DROP TABLE IF EXISTS {$name}";
         // Ignoring checks:
         //      NoCaching: caching inappropriate here as query is performed once over lifetime
         //      DirectQuery: plugin maintains proprietary configs table
         //      NotPrepared: nothing to prepare
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.PreparedSQL.NotPrepared
         $result = $wpdb->query($query);
+        if (function_exists('wp_cache_supports') && wp_cache_supports('flush_group')):
+            wp_cache_flush_group($this->table_name());
+        endif;
         return $result ? true : new \WP_Error('db_drop', 'Database table drop failed.');
     }
 
+    /**
+     * Creates the table and the key salt, then sets the site's table_created flag.
+     *
+     * @return true|\WP_Error
+     */
     public function activate()
     {
-        $this->create();
-        $this->set_crystals();
+        $this->initialize_assets();
+        $created = $this->create();
+        if (true !== $created):
+            return $created;
+        endif;
+        $this->get_key_salt();
+        update_option($this->fieldData['SITE_OPTIONS']['table_created']['slug'], 1, true);
+        return true;
     }
 
-    public function deactivate()
+    /**
+     * Activates when the site's table_created flag is missing. Network activation runs the
+     * activation hook on the current site only, and a site added to the network later doesn't
+     * run it, so each site creates its own table on its first load. The flag is autoloaded, so
+     * the check costs no query.
+     *
+     * @return bool|\WP_Error false when the table was already created
+     */
+    public function maybe_create()
     {
-        $this->drop();
+        $this->initialize_assets();
+        if (get_option($this->fieldData['SITE_OPTIONS']['table_created']['slug'])):
+            return false;
+        endif;
+        return $this->activate();
     }
 
     public function get_config($name, $default = null)
@@ -104,14 +149,14 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
             return null;
         }
 
-        $result = wp_cache_get($name, self::TABLE_NAME);
+        $result = wp_cache_get($name, $this->table_name());
         if (false !== $result):
             return $result;
         endif;
 
         global $wpdb;
         $TABLE = $this->fieldData['TABLE'];
-        $table_name = self::TABLE_NAME;
+        $table_name = esc_sql($this->table_name());
         $value = esc_sql($TABLE['columns']['value']['name']);
         $key = esc_sql($TABLE['columns']['key']['name']);
         // Ignoring checks:
@@ -130,7 +175,7 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
             $result = $default;
         }
         if (!is_wp_error($result)):
-            wp_cache_set($name, $result, self::TABLE_NAME, self::CACHE_EXPIRY);
+            wp_cache_set($name, $result, $this->table_name(), self::CACHE_EXPIRY);
         endif;
         return $result;
     }
@@ -156,9 +201,9 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
         //      NoCaching: wp_cache_set is performed after ->replace()
         //      DirectQuery: plugin maintains proprietary configs table
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.DirectQuery
-        $result = $wpdb->replace($TABLE['name'], $data);
+        $result = $wpdb->replace($this->table_name(), $data);
         if (!is_wp_error($result)):
-            wp_cache_set($name, $value, self::TABLE_NAME, self::CACHE_EXPIRY);
+            wp_cache_set($name, $value, $this->table_name(), self::CACHE_EXPIRY);
         endif;
 
         return $result;
@@ -177,59 +222,105 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
         // Ignoring checks:
         //      DirectQuery: plugin maintains proprietary configs table
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-        $result = $wpdb->delete($TABLE['name'], [
+        $result = $wpdb->delete($this->table_name(), [
             $TABLE['columns']['key']['name'] => esc_sql($name),
         ]);
         if (!is_wp_error($result)):
-            wp_cache_delete($name, self::TABLE_NAME);
+            wp_cache_delete($name, $this->table_name());
         endif;
         return $result;
     }
 
-    private function get_salt()
+    /**
+     * The random per-install salt (raw bytes), created and stored when missing or invalid.
+     * Replacing it makes a stored API key unreadable, so it's only created when there's none.
+     */
+    private function get_key_salt()
     {
-        $default =
-            '4a1f2f8f75ac7b4fff6cf61a7d46fa954c27de0f547a50285cfd35393b12c78debd692d5ce280e34';
-        if ($this->saltSecure):
-            $salt = AUTH_SALT . NONCE_SALT;
-        else:
-            $salt = $default;
+        $slug = $this->fieldData['OPTIONS']['key_salt']['slug'];
+        $stored = $this->get_config($slug);
+        $salt = $stored ? base64_decode($stored, true) : false;
+        if ($salt === false || strlen($salt) !== self::KEY_SALT_BYTES):
+            $salt = random_bytes(self::KEY_SALT_BYTES);
+            $this->insert_or_update_config($slug, base64_encode($salt));
         endif;
-        return str_pad(substr($salt, 0, 64), 64, $default);
+        return $salt;
     }
 
-    private function set_crystals()
+    /**
+     * The secretbox key for the API key: HKDF over WordPress's secure-auth key and salt
+     * (from wp-config.php, or generated by WordPress when they're missing), with the
+     * per-install salt. A copy of the database alone doesn't reveal it.
+     */
+    private function get_encryption_key()
     {
-        $existing_crystals = $this->get_config($this->fieldData['OPTIONS']['crystals']['slug']);
-        if ($existing_crystals) {
-            return;
-        }
-        $salt = $this->get_salt();
-        $indexes = '';
-        for ($ix = 0; $ix < SODIUM_CRYPTO_SECRETBOX_KEYBYTES; $ix++):
-            $index = wp_rand(0, strlen($salt));
-            $indexes .= chr($index | 64);
-        endfor;
-
-        $crystals = base64_encode($indexes);
-        $this->insert_or_update_config($this->fieldData['OPTIONS']['crystals']['slug'], $crystals);
+        return hash_hkdf(
+            'sha256',
+            wp_salt('secure_auth'),
+            SODIUM_CRYPTO_SECRETBOX_KEYBYTES,
+            self::KDF_INFO,
+            $this->get_key_salt(),
+        );
     }
 
-    private function get_crystals()
+    /**
+     * Opens a stored API key (base64 of nonce . ciphertext).
+     */
+    private function decrypt_key($encoded)
     {
-        $converted = '';
-        $salt = $this->get_salt();
+        $decoded = (string) base64_decode($encoded);
+        $encrypted = mb_substr($decoded, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES, null, '8bit');
+        $nonce = mb_substr($decoded, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES, '8bit');
+
         try {
-            $crystals = $this->get_config($this->fieldData['OPTIONS']['crystals']['slug']);
-            $decoded = base64_decode($crystals);
-            $converted = '';
-            for ($ix = 0; $ix < strlen($decoded); $ix++):
-                $converted .= substr($salt, ord(substr($decoded, $ix, 1)) & 63, 1);
-            endfor;
-        } catch (Exception $e) {
-            // do nothing
+            return sodium_crypto_secretbox_open($encrypted, $nonce, $this->get_encryption_key());
+        } catch (\SodiumException $e) {
+            // a malformed value (e.g. a short nonce) can't be opened either
+            return false;
         }
-        return $converted;
+    }
+
+    /**
+     * Loads the stored (encrypted) API key, once per request
+     */
+    private function load_stored_key()
+    {
+        if ($this->has_key):
+            return;
+        endif;
+        $encoded = $this->get_config($this->fieldData['OPTIONS']['key']['slug']);
+        if ($encoded):
+            $this->key = $encoded;
+            $this->has_key = true;
+        endif;
+    }
+
+    /**
+     * The stored API key, opened: '' when none is stored or when it can't be opened (e.g. the
+     * site's security keys or the per-install salt changed). Records which, for key_unreadable.
+     */
+    private function stored_key()
+    {
+        $this->load_stored_key();
+        if (!$this->key):
+            $this->key_unreadable = false;
+            return '';
+        endif;
+        $opened = $this->decrypt_key($this->key);
+        $this->key_unreadable = $opened === false;
+        return $opened === false ? '' : $opened;
+    }
+
+    /**
+     * Whether a key is stored but can't be opened. The value isn't deleted: it becomes
+     * readable again if the security keys are restored, and saving a new key replaces it.
+     */
+    private function stored_key_unreadable()
+    {
+        if (is_null($this->key_unreadable)):
+            $this->stored_key();
+        endif;
+        return $this->key_unreadable;
     }
 
     private function class_is_allowed($class)
@@ -260,7 +351,7 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
 
     public function __get($var)
     {
-        if ($var !== 'key' && $var !== 'has_key') {
+        if (!in_array($var, ['key', 'has_key', 'key_unreadable'], true)) {
             return null;
         }
         if (!$this->caller_is_allowed()) {
@@ -273,32 +364,19 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
                     return ENGAGEMUSE_API_KEY;
                 case 'has_key':
                     return true;
+                case 'key_unreadable':
+                    return false;
             endswitch;
-        endif;
-
-        if (!$this->has_key):
-            $encoded = $this->get_config($this->fieldData['OPTIONS']['key']['slug']);
-            if ($encoded):
-                $this->key = $encoded;
-                $this->has_key = true;
-            endif;
         endif;
 
         switch ($var):
             case 'has_key':
+                $this->load_stored_key();
                 return $this->has_key;
-                break;
             case 'key':
-                if (!$this->key) {
-                    return '';
-                }
-                $crystals = $this->get_crystals();
-                $decoded = base64_decode($this->key);
-                $encrypted = mb_substr($decoded, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES, null, '8bit');
-                $nonce = mb_substr($decoded, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES, '8bit');
-
-                return sodium_crypto_secretbox_open($encrypted, $nonce, $crystals);
-                break;
+                return $this->stored_key();
+            case 'key_unreadable':
+                return $this->stored_key_unreadable();
         endswitch;
 
         return null;
@@ -318,24 +396,98 @@ class Table extends \Bushww\EngageMuse\Common\SingletonAbstract
 
         $value = trim($value);
 
+        // the stored key changes: read it again on next access
+        $this->key = null;
+        $this->has_key = false;
+        $this->key_unreadable = null;
+
         if (!strlen($value)):
             $this->delete_config($this->fieldData['OPTIONS']['key']['slug']);
             return;
         endif;
 
-        $crystals = $this->get_crystals();
         $nonce = random_bytes(SODIUM_CRYPTO_SECRETBOX_NONCEBYTES);
-        $encrypted = sodium_crypto_secretbox($value, $nonce, $crystals);
+        $encrypted = sodium_crypto_secretbox($value, $nonce, $this->get_encryption_key());
         $encoded = base64_encode($nonce . $encrypted);
         return $this->insert_or_update_config($this->fieldData['OPTIONS']['key']['slug'], $encoded);
     }
 
+    /**
+     * Declines other code's queries that use this install's table: returns '', so wpdb::query()
+     * runs nothing and returns false. (Redirecting them to another table would run a DROP,
+     * DELETE or TRUNCATE there.) Matches every site's table in a network. Text in single-quoted
+     * strings, such as a post that mentions the table, isn't a table reference and passes. With
+     * WP_DEBUG on, a _doing_it_wrong() notice names the caller.
+     */
     public function strip_table_from_query($query)
     {
-        global $wpdb;
+        // runs on every query: skip the rest when the query doesn't contain the name at all
+        if (!is_string($query) || stripos($query, self::TABLE_NAME) === false) {
+            return $query;
+        }
+        if (!$this->query_uses_table($query)) {
+            return $query;
+        }
         if ($this->caller_is_allowed()) {
             return $query;
         }
-        return str_ireplace(self::TABLE_NAME, $wpdb->options, $query);
+        if ($this->debug_on()):
+            _doing_it_wrong(
+                esc_html($this->query_caller()),
+                esc_html(sprintf(self::DECLINED_QUERY_NOTICE, self::TABLE_NAME)),
+                '',
+            );
+        endif;
+        return '';
+    }
+
+    /**
+     * Whether the query names one of this install's tables (any site's, in a network) outside
+     * single-quoted strings. Single quotes always mark a string in MySQL, and wpdb::prepare()
+     * puts every %s value in them; backticks and double quotes (with ANSI_QUOTES) can mark a
+     * table name, so those stay. When the strings can't be removed (the regex engine gives up
+     * on a very long query), the query passes: declining it could block saving a post.
+     */
+    private function query_uses_table($query)
+    {
+        global $wpdb;
+        // possessive quantifiers: no backtracking on long values; escapes are \' and ''
+        $unquoted = preg_replace("/'(?:[^'\\\\]++|\\\\.|'')*+'/s", "''", $query);
+        if (!is_string($unquoted)) {
+            return false;
+        }
+        // the base prefix, then a site number on a network's other sites
+        $pattern =
+            '/(?<!\w)' .
+            preg_quote($wpdb->base_prefix, '/') .
+            '(?:\d+_)?' .
+            preg_quote(self::TABLE_NAME, '/') .
+            '(?!\w)/i';
+        return (bool) preg_match($pattern, $unquoted);
+    }
+
+    private function debug_on()
+    {
+        return defined('WP_DEBUG') && WP_DEBUG;
+    }
+
+    /**
+     * The function that called wpdb for the current query, as Class::function or function
+     */
+    private function query_caller()
+    {
+        $trace = (new \Exception())->getTrace();
+        $caller = null;
+        foreach ($trace as $ix => $frame):
+            if (($frame['class'] ?? '') === 'wpdb'):
+                $caller = $trace[$ix + 1] ?? null;
+            endif;
+        endforeach;
+        if (!$caller):
+            return 'unknown';
+        endif;
+        return isset($caller['class'])
+            ? $caller['class'] . '::' . $caller['function']
+            : $caller['function'];
     }
 }

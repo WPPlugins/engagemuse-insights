@@ -16,7 +16,6 @@ class Registry extends \Bushww\EngageMuse\Common\SingletonAbstract
         add_action('init', [$this, 'initialize_assets'], 8);
         add_action('init', [$this, 'register_taxonomy']);
         add_action('init', [$this, 'register_meta']);
-        add_action('admin_menu', [$this, 'hide_menu_conditionally']);
     }
 
     public function initialize_assets()
@@ -34,30 +33,32 @@ class Registry extends \Bushww\EngageMuse\Common\SingletonAbstract
     {
         $single_label = $this->fieldData['LABEL_SINGLE'];
         $plural_label = $this->fieldData['LABEL_PLURAL'];
+        // names go inside tags in the prompt, so no `<`, `>` or backticks (every save path)
+        add_filter('pre_' . $this->fieldData['TAXONOMY'] . '_name', [$this, 'sanitize_term_name']);
         register_taxonomy($this->fieldData['TAXONOMY'], $this->fieldData['POST_TYPES'], [
             'hierarchical' => true,
-            'public' => true,
+            // not for public display: no archives, feeds, query vars or sitemaps.
+            // The terms exist for the JSON/structured data output and the admin UI.
+            'public' => false,
+            'publicly_queryable' => false,
+            'rewrite' => false,
+            'query_var' => false,
+            'show_tagcloud' => false,
+            'show_ui' => true,
             'show_in_rest' => true,
             'show_admin_column' => false,
             'show_in_nav_menus' => false,
-            // menu may be hidden if no posts are analyzed, see hide_menu_conditionally()
             'show_in_menu' => true,
             'meta_box_sanitize_cb' => 'sanitize_text_field',
-            'labels' => [
-                'name' => $plural_label,
-                'singular_name' => $single_label,
-                'menu_name' => $plural_label,
-                'name_admin_bar' => $plural_label,
-                'add_new' => 'Add New',
-                'add_new_item' => "Add New $single_label",
-                'new_item' => "New $single_label",
-                'edit_item' => "Edit $single_label",
-                'view_item' => "View $single_label",
-                'all_items' => "All $plural_label",
-                'search_items' => "Search $plural_label",
-                'not_found' => "No $plural_label found",
-                'not_found_in_trash' => "No $plural_label found in trash",
-            ],
+            'labels' => array_merge(
+                [
+                    'name' => $plural_label,
+                    'singular_name' => $single_label,
+                    'menu_name' => $plural_label,
+                    'name_admin_bar' => $plural_label,
+                ],
+                $this->fieldData['LABELS'],
+            ),
             'show_in_graphql' => true,
             'graphql_single_name' => lcfirst(
                 str_replace([' ', ':'], '', ucwords($single_label, ' ')),
@@ -75,21 +76,7 @@ class Registry extends \Bushww\EngageMuse\Common\SingletonAbstract
             'type' => $this->fieldData['META']['type'],
             'default' => wp_json_encode($this->fieldData['META']['default']),
             'show_in_rest' => $this->fieldData['META']['show_in_rest'],
-            'sanitize_callback' => function ($value) {
-                return wp_kses($value, 'post');
-            },
-            'single' => true,
-        ]);
-        register_meta('post', $this->fieldData['META_LOG']['key'], [
-            'description' => $this->fieldData['META_LOG']['description'],
-            'type' => $this->fieldData['META_LOG']['type'],
-            'default' => wp_json_encode($this->fieldData['META_LOG']['default']),
-            'show_in_rest' => $this->fieldData['META_LOG']['show_in_rest'],
-            'sanitize_callback' => function ($value) {
-                return map_deep($value, function ($val) {
-                    return wp_kses($val, 'post');
-                });
-            },
+            'sanitize_callback' => [$this, 'sanitize_explanation'],
             'single' => true,
         ]);
         register_meta('post', $this->fieldData['META_CONFIDENCE']['key'], [
@@ -106,6 +93,11 @@ class Registry extends \Bushww\EngageMuse\Common\SingletonAbstract
             },
             'single' => true,
         ]);
+        $this->register_term_meta();
+        // REST readers without the capability don't see the explanation or the confidences
+        foreach ($this->fieldData['POST_TYPES'] as $post_type):
+            add_filter("rest_prepare_{$post_type}", [$this, 'hide_profile_meta'], 10, 1);
+        endforeach;
         register_meta('user', $this->fieldData['USERMETA']['key'], [
             'description' => $this->fieldData['USERMETA']['description'],
             'type' => $this->fieldData['USERMETA']['type'],
@@ -118,22 +110,121 @@ class Registry extends \Bushww\EngageMuse\Common\SingletonAbstract
         ]);
     }
 
-    public function hide_menu_conditionally()
+    /**
+     * Removes the explanation and the confidence scores from a post's REST response for users
+     * without REST_PROFILE_CAPABILITY (e.g. visitors). The post's descriptor terms stay public
+     * in REST; only these two aren't.
+     *
+     * @param \WP_REST_Response $response
+     * @return \WP_REST_Response
+     */
+    public function hide_profile_meta($response)
     {
-        if (!taxonomy_exists($this->fieldData['TAXONOMY'])):
-            return;
+        if (current_user_can($this->fieldData['REST_PROFILE_CAPABILITY'])):
+            return $response;
         endif;
-        $has_dimension = get_terms([
-            'taxonomy' => $this->fieldData['TAXONOMY'],
-            'hide_empty' => true,
-            'number' => 1,
-            'fields' => 'ids',
+        if (!($response instanceof \WP_REST_Response)):
+            return $response;
+        endif;
+        $data = $response->get_data();
+        if (!isset($data['meta']) || !is_array($data['meta'])):
+            return $response;
+        endif;
+        unset(
+            $data['meta'][$this->fieldData['META']['key']],
+            $data['meta'][$this->fieldData['META_CONFIDENCE']['key']],
+        );
+        $response->set_data($data);
+        return $response;
+    }
+
+    /**
+     * Term meta for dimensions (top-level terms) and descriptors (child terms)
+     */
+    public function register_term_meta()
+    {
+        $taxonomy = $this->fieldData['TAXONOMY'];
+
+        // descriptors: only `true` counts as preferred
+        $preferred = $this->fieldData['META_PREFERRED'];
+        register_term_meta($taxonomy, $preferred['key'], [
+            'description' => $preferred['description'],
+            'type' => $preferred['type'],
+            'default' => $preferred['default'],
+            'show_in_rest' => $preferred['show_in_rest'],
+            'sanitize_callback' => 'rest_sanitize_boolean',
+            'auth_callback' => [$this, 'auth_descriptor_meta'],
+            'single' => true,
         ]);
-        if (!is_array($has_dimension) || !count($has_dimension)):
-            remove_submenu_page(
-                'edit.php',
-                'edit-tags.php?taxonomy=' . $this->fieldData['TAXONOMY'],
-            );
+
+        // dimensions: read and written by Settings through its own route
+        foreach (
+            ['META_DIMENSION_SELECTED', 'META_SUBMIT_PREFERRED_ONLY', 'META_DISPLAY_PREFERRED_ONLY']
+            as $name
+        ):
+            $meta = $this->fieldData[$name];
+            register_term_meta($taxonomy, $meta['key'], [
+                'description' => $meta['description'],
+                'type' => $meta['type'],
+                'default' => $meta['default'],
+                'show_in_rest' => $meta['show_in_rest'],
+                'sanitize_callback' => 'rest_sanitize_boolean',
+                'single' => true,
+            ]);
+        endforeach;
+
+        $threshold = $this->fieldData['META_CONFIDENCE_THRESHOLD'];
+        register_term_meta($taxonomy, $threshold['key'], [
+            'description' => $threshold['description'],
+            'type' => $threshold['type'],
+            'default' => $threshold['default'],
+            'show_in_rest' => $threshold['show_in_rest'],
+            'sanitize_callback' => [$this, 'sanitize_confidence_threshold'],
+            'single' => true,
+        ]);
+    }
+
+    /**
+     * Meta auth callback: descriptor meta may only be written on child terms.
+     * The edit_term capability is still checked by core before this applies.
+     */
+    public function auth_descriptor_meta($allowed, $meta_key, $term_id)
+    {
+        if (!$allowed):
+            return false;
         endif;
+        $term = get_term(intval($term_id), $this->fieldData['TAXONOMY']);
+        return $term instanceof \WP_Term && intval($term->parent) > 0;
+    }
+
+    /**
+     * Plain text: tags removed, `&` kept as-is (React and the admin escape it when shown).
+     */
+    public function sanitize_explanation($value)
+    {
+        return sanitize_textarea_field((string) $value);
+    }
+
+    /**
+     * Clamp to 0–1. Non-numeric values become 0 (show everything).
+     */
+    public function sanitize_confidence_threshold($value)
+    {
+        if (!is_numeric($value)):
+            return 0.0;
+        endif;
+        return max(0.0, min(1.0, floatval($value)));
+    }
+
+    /**
+     * Removes backticks, `<` and `>` from a dimension or descriptor name: the prompt puts
+     * names inside XML-style tags, so `<` or `>` could form a tag. Core's `pre_term_name`
+     * filters have already escaped them by the time this runs, so both forms are removed.
+     */
+    public function sanitize_term_name($name)
+    {
+        return is_string($name)
+            ? trim(str_replace(['`', '<', '>', '&lt;', '&gt;'], '', $name))
+            : $name;
     }
 }

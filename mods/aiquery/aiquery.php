@@ -6,28 +6,30 @@ if (!defined('ABSPATH')) {
     exit();
 } // Exit if accessed directly
 
+include_once 'vendors/vendor_abstract.php';
+include_once 'vendors/openai.php';
+include_once 'vendors/free.php';
+include_once 'vendors/google.php';
+include_once 'vendors/anthropic.php';
+
 class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
 {
     protected static $_instance = null;
     public $fieldData = null;
     public $mockData = null;
     public $prompt_template = null;
-    public $google_template = null;
     public $envs = [];
+    /** @var Aiquery\Vendors\VendorAbstract[] adapters by vendor, made on first use */
+    protected $vendors = [];
+    /** @var array what construct_prompt() last sent, for the llm_request log: words, dimensions */
+    protected $prompt_stats = [];
     const NONCENAME = 'bwwaiq692125970e56d';
     private $nonceval = null;
 
     public function __construct()
     {
         add_action('init', [$this, 'initialize_assets'], 8);
-        if (file_exists('Constants/mockData.json')):
-            $this->mockData = json_decode(
-                file_get_contents(plugin_dir_path(__FILE__) . 'Constants/mockData.json', false),
-                false,
-            );
-        endif;
         $this->prompt_template = include_once 'prompt_template.php';
-        $this->google_template = include_once 'google_template.php';
         $this->nonceval = __FILE__ . get_current_user_id();
         $env_path = plugin_dir_path(dirname(__FILE__, 2)) . '.env.php';
         $this->envs = file_exists($env_path) ? include $env_path : [];
@@ -42,6 +44,48 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
 
         add_action('wp_ajax_' . $this->fieldData['AJAX_ACTION'], [$this, 'perform_query_ajax']);
         add_action('admin_enqueue_scripts', [$this, 'add_inline_script'], 50);
+        $this->register_log_key();
+
+        // mock mode (development only: `'mock' => true` in the plugin's .env.php)
+        if ($this->envs['mock'] ?? false):
+            $data_path = plugin_dir_path(__FILE__) . $this->fieldData['MOCK']['data_file'];
+            if (file_exists($data_path)):
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local file
+                $this->mockData = json_decode(file_get_contents($data_path), true);
+            endif;
+            add_action('admin_notices', [$this, 'render_mock_notice']);
+        endif;
+    }
+
+    /**
+     * Registers llm_request (one row per vendor call) with the log. Its meta_ref map is a
+     * permanent contract: rows written with it are read with it, so a slot is never reused for
+     * another field.
+     */
+    protected function register_log_key()
+    {
+        $LOG = $this->fieldData['LOG'];
+        $Log = \Bushww\EngageMuse\Data\Log::instance();
+        $Log->report($Log->register_key($LOG['key'], ['meta_refs' => $LOG['meta_refs']]));
+    }
+
+    /**
+     * The nonce action perform_query() verifies, for a form that submits to it (the Dev Page)
+     */
+    public function nonce_action()
+    {
+        return $this->nonceval;
+    }
+
+    public function render_mock_notice()
+    {
+        if (!current_user_can($this->fieldData['CAPABILITY'])):
+            return;
+        endif;
+        printf(
+            '<div class="notice notice-warning"><p>%s</p></div>',
+            esc_html($this->fieldData['MOCK']['notice']),
+        );
     }
 
     /**
@@ -76,6 +120,25 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
         return $error;
     }
 
+    /**
+     * An error whose message the user may see, whatever its code (the front end shows only
+     * messages below 500 otherwise)
+     */
+    protected function handle_public_error($code, $message)
+    {
+        return new \WP_Error($code, $message, [$this->fieldData['PUBLIC_FLAG'] => true]);
+    }
+
+    /**
+     * An adapter's error (VendorAbstract), public when it says so
+     */
+    protected function handle_vendor_error($error)
+    {
+        return empty($error['public'])
+            ? $this->handle_error($error['code'], $error['message'])
+            : $this->handle_public_error($error['code'], $error['message']);
+    }
+
     public function perform_query_ajax()
     {
         if (
@@ -84,13 +147,20 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
                 $this->nonceval,
             )
         ):
-            wp_send_json_error('Forbidden', 403);
+            wp_send_json_error($this->fieldData['ERRORS']['forbidden'], 403);
         endif;
 
         $result = $this->perform_query($_POST);
         if (is_wp_error($result)):
             $error_code = $result->get_error_code();
-            wp_send_json_error($result, is_numeric($error_code) ? intval($error_code) : 500);
+            // built here, as wp_send_json_error builds it from a WP_Error, plus the public flag
+            // (wp_send_json_error drops the error's data)
+            $PUBLIC_FLAG = $this->fieldData['PUBLIC_FLAG'];
+            $error = ['code' => $error_code, 'message' => $result->get_error_message()];
+            if (($result->get_error_data()[$PUBLIC_FLAG] ?? false) === true):
+                $error[$PUBLIC_FLAG] = true;
+            endif;
+            wp_send_json_error([$error], is_numeric($error_code) ? intval($error_code) : 500);
             die();
         endif;
         $did_update = false;
@@ -104,13 +174,37 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
                 wp_send_json_success($result, 200);
             endif;
         endif;
-        wp_send_json_error(__('Error updating terms', 'engagemuse-insights'), 500);
+        wp_send_json_error($this->fieldData['ERRORS']['terms_not_updated'], 500);
+    }
+
+    /**
+     * The adapter for a vendor (a VENDORS value). OpenAI's for any other value, as before
+     * adapters existed.
+     *
+     * @return Aiquery\Vendors\VendorAbstract
+     */
+    public function get_vendor($vendor_id)
+    {
+        $VENDORS = \Bushww\EngageMuse\Mods\LLMConfig::instance()->fieldData['VENDORS'];
+        $classes = [
+            $VENDORS['FREE'] => Aiquery\Vendors\Free::class,
+            $VENDORS['OPENAI'] => Aiquery\Vendors\OpenAi::class,
+            $VENDORS['GOOGLE'] => Aiquery\Vendors\Google::class,
+            $VENDORS['ANTHROPIC'] => Aiquery\Vendors\Anthropic::class,
+        ];
+        $class = $classes[$vendor_id] ?? Aiquery\Vendors\OpenAi::class;
+        $this->vendors[$vendor_id] ??= new $class(
+            $vendor_id,
+            $this->fieldData['ERRORS'],
+            $this->fieldData['LOG'],
+        );
+        return $this->vendors[$vendor_id];
     }
 
     public function perform_query($params)
     {
         if (!is_user_logged_in() || !current_user_can($this->fieldData['CAPABILITY'])):
-            return $this->handle_error(401, 'Unauthorized');
+            return $this->handle_error(401, $this->fieldData['ERRORS']['unauthorized']);
         endif;
 
         if (
@@ -119,62 +213,39 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
                 $this->nonceval,
             )
         ):
-            return $this->handle_error(403, 'Forbidden');
+            return $this->handle_error(403, $this->fieldData['ERRORS']['forbidden']);
         endif;
 
         $configs = \Bushww\EngageMuse\CPT\AudienceDimensions\Management::instance()->configs;
+        // nothing to analyze: stop before building the prompt (and before mock mode)
+        if (empty($configs['dimensions'])):
+            return $this->handle_public_error(400, $this->fieldData['ERRORS']['no_dimensions']);
+        endif;
         $post_id = intval($params[$this->fieldData['PARAMETERS']['post_id']] ?? null);
         $post_title = sanitize_text_field(
             $params[$this->fieldData['PARAMETERS']['post_title']] ?? null,
         );
         $post_content = $params[$this->fieldData['PARAMETERS']['post_content']] ?? null;
 
-        if ($this->envs['mock'] ?? false):
-            // for mock data, we simply merge the $params with the randomly-generated data
-            $body = array_merge(
-                $this->get_mock_data(),
-                ['metadata' => "This is a mock \"placeholder\" explanation for post $post_id"],
-                (array) $params,
-            );
-
-            if ($post_id):
-                \update_metadata(
-                    'post',
-                    $post_id,
-                    \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()->fieldData[
-                        'META_LOG'
-                    ]['key'],
-                    $body,
-                );
-            endif;
-
-            sleep(1);
-
-            return $body;
-        endif;
-
         if ($post_title && $post_content):
             $request_body = $this->construct_prompt($post_title, $post_content);
+            // a WP_Error when the post doesn't exist
         elseif ($post_id):
             $request_body = $this->construct_prompt_for_postid($post_id);
 
-            if (!$request_body):
-                return $this->handle_error(500, "Unknown post $post_id");
+            if (!$request_body || is_wp_error($request_body)):
+                return $this->handle_error(
+                    500,
+                    sprintf($this->fieldData['ERRORS']['unknown_post'], $post_id),
+                );
             endif;
         else:
-            return $this->handle_error(400, 'Missing post data');
+            return $this->handle_error(400, $this->fieldData['ERRORS']['missing_post_data']);
         endif;
 
-        $llm_vendor = $configs['vendor'];
-        $llm_url = \Bushww\EngageMuse\Mods\LLMConfig::instance()->fieldData['OPTIONS']['vendor'][
-            'constants'
-        ][$llm_vendor]['url'];
-        if (strpos($llm_url, '%s') > 0):
-            $llm_url = sprintf($llm_url, $configs['model']);
-        endif;
-        $llm_key = \Bushww\EngageMuse\Data\Table::instance()->key;
+        $vendor = $this->get_vendor($configs['vendor']);
 
-        if ($llm_vendor !== 'Free'):
+        if ($vendor->allows_prompt_filter()):
             /**
              * Filters the constructed prompt
              *
@@ -190,68 +261,115 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
             );
         endif;
 
-        $auth_header_keyval = \Bushww\EngageMuse\Mods\LLMConfig::instance()->fieldData[
-            'AUTH_HEADER'
-        ][$llm_vendor];
-
-        $received = \wp_remote_post($llm_url, [
-            'headers' => [
-                'Content-Type' => 'application/json',
-                'Content-Length' => strlen($request_body),
-                $auth_header_keyval['key'] => sprintf($auth_header_keyval['value'], $llm_key),
-            ],
-            'timeout' => 90,
-            'body' => $request_body,
-        ]);
-
-        if (empty($received)):
-            return $this->handle_error(500, 'Unknown submission error');
-        elseif (is_wp_error($received)):
-            return $this->handle_error(500, $received->get_message());
+        // mock mode: the request is built as for a real analysis, but not sent
+        if ($this->envs['mock'] ?? false):
+            return $this->mock_response($post_id, $request_body, $configs);
         endif;
 
+        // Free's proxy uses its own key: the stored key isn't read or sent
+        $auth_headers = [];
+        if ($vendor->uses_stored_key()):
+            $Table = \Bushww\EngageMuse\Data\Table::instance();
+            // a stored key that can't be opened: don't send the request without it
+            if ($Table->key_unreadable):
+                return $this->handle_public_error(
+                    400,
+                    $Table->fieldData['OPTIONS']['key']['ui']['unreadable'],
+                );
+            endif;
+            // read here, not by the adapter: only a few classes may read the key
+            // (Table::class_is_allowed)
+            $auth_headers = $vendor->auth_headers($Table->key);
+        endif;
+
+        $started = microtime(true);
+        $received = \wp_remote_post($vendor->url($configs['model']), [
+            'headers' => array_merge(
+                [
+                    'Content-Type' => 'application/json',
+                    'Content-Length' => strlen($request_body),
+                ],
+                $vendor->contract_headers(),
+                $auth_headers,
+            ),
+            'timeout' => $vendor->timeout(),
+            'body' => $request_body,
+        ]);
+        $duration_ms = intval(round((microtime(true) - $started) * 1000));
+
+        [$result, $status, $http_code, $body_array] = $this->read_response(
+            $vendor,
+            $received,
+            $post_id,
+        );
+        // dev mode: the response as received, for debugging and test fixtures
+        if (($this->envs['dev'] ?? false) && $post_id):
+            $RAW = $this->fieldData['RAW_EXCHANGE'];
+            $this->save_raw_exchange($post_id, [
+                $RAW['fields']['mode'] => $RAW['modes']['dev'],
+                $RAW['fields']['vendor'] => (string) $configs['vendor'],
+                $RAW['fields']['http_code'] => $http_code,
+                $RAW['fields']['response'] => $this->raw_body($received),
+            ]);
+        endif;
+        $this->log_request([
+            'post_id' => $post_id,
+            'source' => $this->request_source($params),
+            'vendor_id' => $configs['vendor'],
+            'vendor' => $vendor,
+            'model_sent' => $this->model_sent($request_body, $configs['model']),
+            'body' => $body_array,
+            'status' => $status,
+            'http_code' => $http_code,
+            'duration_ms' => $duration_ms,
+        ]);
+        return $result;
+    }
+
+    /**
+     * The vendor's response as the analysis result (the output, or an error), with what the
+     * llm_request log records about it
+     *
+     * @return array [result, status, HTTP code or null, decoded body or null]
+     */
+    protected function read_response($vendor, $received, $post_id)
+    {
+        $STATUSES = $this->fieldData['LOG']['STATUSES'];
+
+        if (empty($received)):
+            return [
+                $this->handle_error(500, $this->fieldData['ERRORS']['submission_error']),
+                $STATUSES['http_error'],
+                null,
+                null,
+            ];
+        elseif (is_wp_error($received)):
+            return [
+                $this->handle_error(500, $received->get_error_message()),
+                $this->is_timeout($received) ? $STATUSES['timeout'] : $STATUSES['http_error'],
+                null,
+                null,
+            ];
+        endif;
+
+        $code = $received['response']['code'] ?? null;
+        $http_code = is_numeric($code) ? intval($code) : null;
         if (gettype($received['body']) == 'object'):
-            $body_array = (array) $body;
+            $body_array = (array) $received['body'];
         else:
             $body_array = json_decode($received['body'], true);
         endif;
-        // prettier-ignore
-        if ($received['response']['code'] === 429):
-            $error_message =
-                $llm_vendor === 'Free'
-                    ? __(
-                        'You have reached the limits of the Free option. Please wait until tomorrow to submit more requests.',
-                        'engagemuse-insights',
-                    )
-                    : __(
-                        'Requests from LLM have been throttled. Please try again later.',
-                        'engagemuse-insights',
-                    );
-            return $this->handle_error($received['response']['code'], $error_message);
-        elseif (isset($body_array['error'])):
-            return $this->handle_error(
-                $received['response']['code'] ?? 500,
-                sprintf(
-                    /* translators: 1: generated error message */
-                    __('Error from LLM: %s', 'engagemuse-insights'),
-                    $body_array['error']['message'],
-                ),
-            );
-        elseif (isset($body_array['success']) && !$body_array['success']):
-            return $this->handle_error(
-                $received['response']['code'] ?? 500,
-                __('There was an error submitting to the LLM.', 'engagemuse-insights'),
-            );
+        $error = $vendor->response_error($body_array, $code);
+        if ($error):
+            return [
+                $this->handle_vendor_error($error),
+                $STATUSES['http_error'],
+                $http_code,
+                $body_array,
+            ];
         endif;
 
-        switch ($llm_vendor):
-            case 'Google':
-                $output = $this->parse_output_google($body_array, $post_id);
-                break;
-            default:
-                $output = $this->parse_output_openai($body_array, $post_id);
-                break;
-        endswitch;
+        $output = $vendor->parse_output($body_array);
 
         /**
          * Filters the 'output' portion of the response received from LLM
@@ -267,99 +385,213 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
             $post_id,
         );
 
-        if (!$output) {
-            if ($body_array['incomplete_details'] ?? false):
-                // prettier-ignore
-                if (($body_array['incomplete_details']['reason'] ?? '') == 'max_output_tokens'):
-                    return $this->handle_error(
-                        500,
-                        __(
-                            'Output token limit exceeded. Try reducing the LLM submission word limit.',
-                            'engagemuse-insights',
-                        ),
-                    );
-                else:
-                    return $this->handle_error(
-                        500,
-                        sprintf(
-                            /* translators: 1: generated error message */
-                            __('Incomplete response: %s', 'engagemuse-insights'),
-                            $body_array['incomplete_details']['reason'] ?? 'unsure why',
-                        ),
-                    );
-                endif;
+        if (!$output):
+            // why there's no output: the vendor's stop, an HTTP error, or the format
+            $stop = $vendor->stop_status($body_array);
+            if (in_array($stop, [$STATUSES['max_tokens'], $STATUSES['refusal']], true)):
+                $status = $stop;
+            elseif (!is_null($http_code) && $http_code >= 400):
+                $status = $STATUSES['http_error'];
+            else:
+                $status = $STATUSES['format_error'];
             endif;
-            return $this->envs['dev'] ?? false
-                ? this->handle_error(500, $received['body'])
-                : $this->handle_error(500, __('Response format error', 'engagemuse-insights'));
-        }
 
-        return $output;
+            $error = $vendor->incomplete_error($body_array);
+            if ($error):
+                return [$this->handle_vendor_error($error), $status, $http_code, $body_array];
+            endif;
+            return [
+                $this->envs['dev'] ?? false
+                    ? $this->handle_error(500, $received['body'])
+                    : $this->handle_error(500, $this->fieldData['ERRORS']['format_error']),
+                $status,
+                $http_code,
+                $body_array,
+            ];
+        endif;
+
+        return [$output, $STATUSES['completed'], $http_code, $body_array];
     }
 
-    public function get_mock_data()
+    /**
+     * The response body as received: a string, the transport error's message, or '' when
+     * there was nothing
+     */
+    protected function raw_body($received)
     {
+        if (is_wp_error($received)):
+            return $received->get_error_message();
+        endif;
+        $body = is_array($received) ? $received['body'] ?? '' : '';
+        return is_string($body) ? $body : (string) wp_json_encode($body);
+    }
+
+    /**
+     * Dev and mock modes only: the latest exchange for a post, under a protected meta key
+     * (not registered, so not in REST). Nothing in the plugin reads it.
+     */
+    protected function save_raw_exchange($post_id, $record)
+    {
+        $RAW = $this->fieldData['RAW_EXCHANGE'];
+        $record = array_merge([$RAW['fields']['saved_at'] => gmdate('Y-m-d H:i:s')], $record);
+        // update_metadata unslashes its value; slash it so it's stored faithfully
+        \update_metadata('post', $post_id, $RAW['key'], \wp_slash($record));
+    }
+
+    /**
+     * WordPress reports a timeout as a transport error (cURL error 28); no error code tells it
+     * apart from other transport errors
+     */
+    protected function is_timeout($error)
+    {
+        $message = strtolower($error->get_error_message());
+        return strpos($message, 'curl error 28') !== false ||
+            strpos($message, 'timed out') !== false;
+    }
+
+    /**
+     * The request's source (a LOG SOURCES value), or null when missing or unknown
+     */
+    protected function request_source($params)
+    {
+        $source = sanitize_key((string) ($params[$this->fieldData['PARAMETERS']['source']] ?? ''));
+        return in_array($source, $this->fieldData['LOG']['SOURCES'], true) ? $source : null;
+    }
+
+    /**
+     * The model in the request as sent (after any `constructed_prompt` change); the configured
+     * model when the body has none (Google's is in the URL)
+     */
+    protected function model_sent($request_body, $configured_model)
+    {
+        $request = json_decode((string) $request_body, true);
+        $model = is_array($request) ? $request['model'] ?? null : null;
+        return is_string($model) && strlen($model) ? $model : (string) $configured_model;
+    }
+
+    /**
+     * Writes the llm_request row for a vendor call. A failure is reported, never returned:
+     * logging doesn't stop the analysis.
+     */
+    protected function log_request($call)
+    {
+        $LOG = $this->fieldData['LOG'];
+        $FIELDS = $LOG['FIELDS'];
+        $fields = array_merge($call['vendor']->usage($call['body'], $call['model_sent']), [
+            $FIELDS['vendor'] => (string) $call['vendor_id'],
+            $FIELDS['source'] => $call['source'],
+            $FIELDS['model_sent'] => $call['model_sent'],
+            $FIELDS['status'] => $call['status'],
+            $FIELDS['http_code'] => $call['http_code'],
+            $FIELDS['duration_ms'] => $call['duration_ms'],
+            $FIELDS['words_sent'] => $this->prompt_stats['words_sent'] ?? null,
+            $FIELDS['dimensions'] => $this->prompt_stats['dimensions'] ?? null,
+        ]);
+        $Log = \Bushww\EngageMuse\Data\Log::instance();
+        $Log->report(
+            $Log->add(
+                $LOG['key'],
+                $fields,
+                $call['post_id'] ? $LOG['object_type'] : null,
+                $call['post_id'] ?: null,
+            ),
+        );
+    }
+
+    /**
+     * Mock mode: a simulated response for the selected dimensions, shaped like a real one
+     * (keyed by dimension name, plus the explanation). The post's raw exchange keeps the
+     * request that would have been sent, so the prompt can be reviewed without using tokens.
+     */
+    protected function mock_response($post_id, $request_body, $configs)
+    {
+        $MOCK = $this->fieldData['MOCK'];
+        $cptFieldData = \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()->fieldData;
+        $body = $this->get_mock_data($configs['dimensions'] ?? []);
+        $body[$cptFieldData['RESPONSE_META_KEY']] = sprintf($MOCK['metadata'], $post_id);
+
+        if ($post_id):
+            $RAW = $this->fieldData['RAW_EXCHANGE'];
+            $request = json_decode($request_body, true);
+            $this->save_raw_exchange($post_id, [
+                $RAW['fields']['mode'] => $RAW['modes']['mock'],
+                $RAW['fields']['vendor'] => (string) ($configs['vendor'] ?? ''),
+                $RAW['fields']['request'] => is_array($request) ? $request : $request_body,
+                $RAW['fields']['response'] => $body,
+            ]);
+        endif;
+        if (intval($MOCK['delay_seconds']) > 0):
+            sleep(intval($MOCK['delay_seconds']));
+        endif;
+        return $body;
+    }
+
+    /**
+     * Simulated descriptors for each selected dimension: now and then `indeterminate`,
+     * otherwise a few picked from get_mock_pool() with random confidence scores.
+     *
+     * @param array $dimensions selected dimension records (Management::get_selected_dimensions)
+     */
+    public function get_mock_data($dimensions = [])
+    {
+        $MOCK = $this->fieldData['MOCK'];
+        $INDETERMINATE = \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()->fieldData[
+            'INDETERMINATE'
+        ];
         $data = [];
-        foreach (get_object_vars($this->mockData) as $key => $values):
-            if (wp_rand(0, 3)):
-                $data[$key] = array_map(function ($ix) use ($values) {
-                    return (array) $values[$ix];
-                }, array_rand($values, 2));
-            else:
-                $data[$key] = [['descriptor' => 'indeterminate', 'confidence' => 0.9]];
+        foreach ((array) $dimensions as $dimension):
+            if (!wp_rand(0, max(1, intval($MOCK['indeterminate_odds'])) - 1)):
+                $data[$dimension['name']] = [['descriptor' => $INDETERMINATE, 'confidence' => 0.9]];
+                continue;
             endif;
+            $pool = $this->get_mock_pool($dimension);
+            $picked = (array) array_rand($pool, min(intval($MOCK['picks']), count($pool)));
+            $data[$dimension['name']] = array_map(function ($ix) use ($pool) {
+                return ['descriptor' => $pool[$ix], 'confidence' => wp_rand(10, 100) / 100];
+            }, $picked);
         endforeach;
         return $data;
     }
 
-    protected function parse_output_openai(&$body_array, $post_id = null)
+    /**
+     * Descriptor names to pick from: the preferred ones when the dimension submits preferred
+     * only, else the names in mockData.json for that dimension, else its existing descriptors,
+     * else generic placeholders. `indeterminate` is never in the pool.
+     */
+    protected function get_mock_pool($dimension)
     {
-        $output = null;
-        foreach ($body_array['output'] as &$outitem):
-            if ($outitem['type'] === 'message'):
-                $meta_log_key = \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()
-                    ->fieldData['META_LOG']['key'];
-                try {
-                    $output = json_decode($outitem['content'][0]['text'], 1);
-                    $outitem['content'][0]['text'] = $output;
-                    if ($post_id):
-                        \update_metadata('post', $post_id, $meta_log_key, $body_array);
-                        wp_cache_delete($meta_log_key, \Bushww\EngageMuse\Data\Table::TABLE_NAME);
-                    endif;
-                } catch (Exception $e) {
-                    return $this->handle_error(500, $e->getMessage());
-                }
-                break;
-            endif;
-        endforeach;
-        return $output;
-    }
+        $management = \Bushww\EngageMuse\CPT\AudienceDimensions\Management::instance();
+        $INDETERMINATE = \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()->fieldData[
+            'INDETERMINATE'
+        ];
+        $not_indeterminate = function ($name) use ($INDETERMINATE) {
+            return strlen($name) && strtolower($name) !== $INDETERMINATE;
+        };
 
-    public function parse_output_google(&$body_array, $post_id = null)
-    {
-        $output = null;
-        foreach ($body_array['candidates'][0]['content']['parts'] ?? [] as $outitem):
-            if (isset($outitem['text'])):
-                $meta_log_key = \Bushww\EngageMuse\CPT\AudienceDimensions\Registry::instance()
-                    ->fieldData['META_LOG']['key'];
-                try {
-                    $output = json_decode($outitem['text'], 1);
-                    if (gettype($output) !== 'array'):
-                        continue;
-                    endif;
-                    $body_array['output'][0]['content'][0]['text'] ??= $output;
-                    $body_array['created_at'] = time();
-                    if ($post_id):
-                        \update_metadata('post', $post_id, $meta_log_key, $body_array);
-                        wp_cache_delete($meta_log_key, \Bushww\EngageMuse\Data\Table::TABLE_NAME);
-                    endif;
-                } catch (Exception $e) {
-                    return $this->handle_error(500, $e->getMessage());
-                }
-                break;
-            endif;
-        endforeach;
-        return $output;
+        $preferred = $this->submitted_preferred($dimension);
+        if (count($preferred)):
+            return $preferred;
+        endif;
+
+        $from_file = array_filter(
+            array_column($this->mockData[$dimension['name']] ?? [], 'descriptor'),
+            $not_indeterminate,
+        );
+        if (count($from_file)):
+            return array_values($from_file);
+        endif;
+
+        $existing = array_filter(
+            array_map(function ($term) {
+                return wp_specialchars_decode($term->name, ENT_QUOTES);
+            }, (array) $management->get_existing_terms($dimension['term_id'])),
+            $not_indeterminate,
+        );
+        if (count($existing)):
+            return array_values($existing);
+        endif;
+
+        return $this->fieldData['MOCK']['placeholders'];
     }
 
     public function add_inline_script()
@@ -398,7 +630,8 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
     public function truncate($content, $wordlimit)
     {
         $wordix = str_word_count($content, 2);
-        if ($wordlimit > count($wordix)) {
+        // within the limit (including exactly at it): nothing to cut
+        if ($wordlimit >= count($wordix)) {
             return $content;
         }
         $stoplength = array_keys($wordix)[$wordlimit];
@@ -410,12 +643,9 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
         $configs = \Bushww\EngageMuse\CPT\AudienceDimensions\Management::instance()->configs;
         $post = get_post($post_id, OBJECT, 'display');
         if (is_wp_error($post) || !$post) {
-            // prettier-ignore
             return $this->handle_error(
                 'not_found',
-                sprintf(
-                    /* translators: 1: numeric post ID */
-                    __('Post with ID %s was not found.', 'engagemuse-insights'), $post_id),
+                sprintf($this->fieldData['ERRORS']['post_not_found'], $post_id),
             );
         }
         $post_title = $post->post_title;
@@ -425,45 +655,44 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
 
     public function construct_prompt($post_title, $raw_post_content)
     {
-        $_schema = $this->prompt_template['request']['text']['format']['schema'];
+        $_schema = $this->prompt_template['schema'];
         $configs = \Bushww\EngageMuse\CPT\AudienceDimensions\Management::instance()->configs;
+        $vendor = $this->get_vendor($configs['vendor']);
 
-        $post_content = str_replace(['&nbsp;', PHP_EOL], ' ', wp_strip_all_tags($raw_post_content));
-        if ($configs['vendor'] === 'Free'):
-            $post_content = $this->truncate($post_content, 500);
-        elseif ($configs['wordlimit']):
-            $post_content = $this->truncate($post_content, $configs['wordlimit']);
+        $full_content = str_replace(['&nbsp;', PHP_EOL], ' ', wp_strip_all_tags($raw_post_content));
+        $post_content = $full_content;
+        $word_limit = $vendor->word_limit($configs);
+        if ($word_limit):
+            $post_content = $this->truncate($full_content, $word_limit);
         endif;
-        $ol_dimensions = [];
-        foreach ($configs['dimensions'] as $ix => $name):
-            $ol_dimensions[] = sprintf('%d: `%s`', $ix + 1, $name);
-        endforeach;
+        $dimension_names = array_column($configs['dimensions'], 'name');
+        $this->prompt_stats = [
+            'words_sent' => str_word_count($post_content),
+            'dimensions' => count($configs['dimensions']),
+        ];
 
-        $json_dimensions = array_reduce(
-            $configs['dimensions'],
-            function ($carry, $name) {
-                return $carry . "`$name`: descriptors for $name; ";
-            },
-            '',
-        );
-
+        // data only: the dimensions (with any preferred lists), then the article last,
+        // marked when it was cut to the word limit
         $user_content =
+            $this->dimensions_block($configs['dimensions']) .
             sprintf(
-                $this->prompt_template['prompt']['Instructions'],
-                implode(', ', $ol_dimensions),
-                $post_title,
-            ) . PHP_EOL;
+                $this->prompt_template['prompt']['Article'],
+                $this->prompt_text($post_title),
+                $this->prompt_text($post_content),
+                $post_content !== $full_content
+                    ? $this->prompt_template['prompt']['Truncated']
+                    : '',
+            );
 
-        $user_content .= __('Input: ', 'engagemuse-insights') . $post_content;
-
+        // the dimension arrays first, then `metadata`: the model writes properties in schema
+        // order, so the evidence is written after the descriptors it explains
         $_schema['properties'] = array_merge(
-            $_schema['properties'],
             array_reduce(
-                $configs['dimensions'],
+                $dimension_names,
                 function ($carry, $name) {
                     $carry[$name] = [
                         'type' => 'array',
-                        'description' => "Descriptors for `$name`",
+                        'description' => 'Descriptors for ' . $this->prompt_name($name),
                         'items' => [
                             'type' => 'object',
                             'properties' => [
@@ -485,44 +714,82 @@ class Aiquery extends \Bushww\EngageMuse\Common\SingletonAbstract
                 },
                 [],
             ),
+            $_schema['properties'],
         );
 
-        $_schema['required'] = array_merge($_schema['required'], $configs['dimensions']);
+        $_schema['required'] = array_merge($dimension_names, $_schema['required']);
 
-        switch ($configs['vendor']):
-            case 'Google':
-                $assembled_request = $this->assemble_google($configs, $user_content, $_schema);
-                break;
-            default:
-                $assembled_request = $this->assemble_openai($configs, $user_content, $_schema);
-                break;
-        endswitch;
+        $assembled_request = $vendor->assemble_request(
+            $configs['model'],
+            $this->prompt_template['instructions'],
+            $user_content,
+            $_schema,
+        );
 
         return wp_json_encode($assembled_request, JSON_PRETTY_PRINT);
     }
 
-    protected function assemble_openai($configs, $user_content, $_schema)
+    /**
+     * The <dimensions> block: one <dimension> per selected dimension, in the given order
+     * (sorted by name). A dimension that submits preferred descriptors only and has any gets
+     * a <preferred> list, one per line; the rule for using it is in `instructions`.
+     * A dimension with the flag but no preferred descriptors is prompted as if it were off.
+     */
+    protected function dimensions_block($dimensions)
     {
-        $assembled_request = array_merge($this->prompt_template['request'], [
-            'model' => $configs['model'],
-        ]);
-        $assembled_request['input'][] = [
-            'role' => 'user',
-            'content' => __('Instructions: ', 'engagemuse-insights') . $user_content,
-        ];
-        $assembled_request['text']['format']['schema'] = $_schema;
-        return $assembled_request;
+        $template = $this->prompt_template['prompt'];
+        $blocks = '';
+        foreach ((array) $dimensions as $dimension):
+            $preferred_block = '';
+            $preferred = array_map([$this, 'prompt_name'], $this->submitted_preferred($dimension));
+            if (count($preferred)):
+                $preferred_block = sprintf($template['Preferred'], implode("\n", $preferred));
+            endif;
+            $blocks .= sprintf(
+                $template['Dimension'],
+                $this->prompt_name($dimension['name']),
+                $preferred_block,
+            );
+        endforeach;
+        return sprintf($template['Dimensions'], $blocks);
     }
 
-    protected function assemble_google($configs, $user_content, $_schema)
+    /**
+     * Names of the preferred descriptors to submit for a dimension: none unless it submits
+     * preferred only, and no more than the vendor's limit (the first ones by name).
+     */
+    protected function submitted_preferred($dimension)
     {
-        $assembled_request = $this->google_template;
-        $assembled_request['contents'][0]['parts'][0]['text'] =
-            __('Instructions: ', 'engagemuse-insights') .
-            $this->prompt_template['request']['instructions'] .
-            $user_content;
+        if (empty($dimension['submit_preferred_only'])):
+            return [];
+        endif;
+        $management = \Bushww\EngageMuse\CPT\AudienceDimensions\Management::instance();
+        $names = array_values(
+            array_filter(
+                array_column($management->get_preferred_descriptors($dimension['term_id']), 'name'),
+                fn($name) => strlen($this->prompt_name($name)),
+            ),
+        );
+        $limit = $this->get_vendor($management->configs['vendor'])->preferred_limit();
+        return $limit ? array_slice($names, 0, $limit) : $names;
+    }
 
-        $assembled_request['generationConfig']['responseJsonSchema'] = $_schema;
-        return $assembled_request;
+    /**
+     * A dimension or descriptor name as written in the prompt: without `<` and `>`, which
+     * could form a tag, or backticks (removed on save too; existing terms may still have them).
+     */
+    protected function prompt_name($name)
+    {
+        return trim(str_replace(['`', '<', '>'], '', (string) $name));
+    }
+
+    /**
+     * The title or content as written in the prompt: without our own tag names (opening or
+     * closing, in any case), so the text can't close its <article> early.
+     */
+    protected function prompt_text($text)
+    {
+        $tags = implode('|', array_map('preg_quote', $this->prompt_template['prompt']['Tags']));
+        return preg_replace('#<\s*/?\s*(?:' . $tags . ')\b[^>]*>#i', '', (string) $text);
     }
 }

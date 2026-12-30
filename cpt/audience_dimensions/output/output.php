@@ -16,39 +16,79 @@ class Output extends \Bushww\EngageMuse\Common\SingletonAbstract
         add_action('wp_head', [$this, 'output_scripts']);
     }
 
+    /**
+     * The visibility rule: whether a descriptor appears in the public outputs (the JSON-LD
+     * and JSON in wp_head) on a post. Admin views are unfiltered. All must be true:
+     * - it isn't `indeterminate` (dropped even beside other descriptors, which are judged
+     *   on their own);
+     * - it's preferred, if the dimension has `display_preferred_only`;
+     * - its score in the post's confidence map is >= the dimension's `confidence_threshold`,
+     *   or it has no score (assigned by hand).
+     *
+     * @param object $term the descriptor (a child term)
+     * @param array $dimension its dimension's record (Management::get_dimensions())
+     * @param array $confidences the post's confidence map, keyed `_<term_id>`
+     * @return bool
+     */
+    public function is_public_descriptor($term, $dimension, $confidences = [])
+    {
+        $fieldData = Registry::instance()->fieldData;
+        $name = wp_specialchars_decode((string) $term->name, ENT_QUOTES);
+        if (strtolower(trim($name)) === $fieldData['INDETERMINATE']):
+            return false;
+        endif;
+        if (
+            !empty($dimension['display_preferred_only']) &&
+            !get_term_meta(intval($term->term_id), $fieldData['META_PREFERRED']['key'], true)
+        ):
+            return false;
+        endif;
+        $score = $confidences['_' . intval($term->term_id)] ?? null;
+        if ($score === null || $score === ''):
+            return true;
+        endif;
+        return floatval($score) >= floatval($dimension['confidence_threshold'] ?? 0);
+    }
+
     public function generate_json()
     {
+        $fieldData = Registry::instance()->fieldData;
         $post_id = get_the_ID();
-        $terms = wp_get_object_terms($post_id, Registry::instance()->fieldData['TAXONOMY']);
+        $terms = wp_get_object_terms($post_id, $fieldData['TAXONOMY']);
         if (is_wp_error($terms) || !count($terms)) {
             return;
         }
-        $dimensions_terms = Management::instance()->get_existing_terms(0);
-        $dimensions = [];
-        foreach ($dimensions_terms as $term):
-            $dimensions["{$term->term_id}"] = $term->name;
-        endforeach;
+        // every dimension with descriptors on the post, whether selected for analysis or not
+        $dimensions = array_column(Management::instance()->get_dimensions(), null, 'term_id');
+        $confidences = get_post_meta($post_id, $fieldData['META_CONFIDENCE']['key'], true);
+        $confidences = is_array($confidences) ? $confidences : [];
         $audient = [
             '@type' => 'PeopleAudience',
             '@id' => get_permalink() . '#audience',
-            'audienceType' => Registry::instance()->fieldData['JSON']['audienceType'],
+            'audienceType' => $fieldData['JSON']['audienceType'],
             'additionalProperty' => [],
         ];
+        // a dimension with no public descriptor is left out, as `indeterminate` is
         foreach ($terms as $term):
-            if (!$term->parent) {
+            $dimension = $dimensions[intval($term->parent)] ?? null;
+            if (!$dimension || !$this->is_public_descriptor($term, $dimension, $confidences)) {
                 continue;
             }
-            if (strtolower($term->name) === 'indeterminate') {
-                continue;
-            }
+            // plain text: wp_json_encode (with JSON_HEX_TAG) makes it safe in the script tag,
+            // and term names are stored HTML-escaped (`&amp;`)
             $audient['additionalProperty'][] = [
                 '@type' => 'PropertyValue',
-                'name' => esc_js($dimensions["{$term->parent}"]),
-                'value' => esc_js($term->name),
+                'name' => $dimension['name'],
+                'value' => wp_specialchars_decode((string) $term->name, ENT_QUOTES),
             ];
         endforeach;
+        // nothing public: no audience at all, as for a post that hasn't been analyzed
+        if (!count($audient['additionalProperty'])) {
+            return;
+        }
+        // by dimension name; descriptors of one dimension keep their order (usort is stable)
         usort($audient['additionalProperty'], function ($a, $b) {
-            return $a['name'] < $b['name'] ? -1 : 1;
+            return strcmp($a['name'], $b['name']);
         });
 
         /**
@@ -95,6 +135,11 @@ class Output extends \Bushww\EngageMuse\Common\SingletonAbstract
         }
 
         $json = $this->generate_json();
+        // no public descriptors (or no analysis): print no empty script tags, and no
+        // `var … = ` without a value, which is a JavaScript syntax error
+        if (!$json) {
+            return;
+        }
 
         if ($show_schema):
             wp_print_inline_script_tag($json, [

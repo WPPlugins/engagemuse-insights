@@ -67,7 +67,7 @@ ob_start();
         "heads": {
             "title": "<?php esc_html_e('Title', 'engagemuse-insights'); ?>",
             "post_status": "<?php esc_html_e('Post Status', 'engagemuse-insights'); ?>",
-            "profile": "<?php esc_html_e('EngageMuse Insights Reader Profile', 'engagemuse-insights'); ?>"
+            "profile": "<?php esc_html_e('EngageMuse Insights Reader Profile*', 'engagemuse-insights'); ?>"
         },
         "actions": {
             "clear": {
@@ -81,12 +81,24 @@ ob_start();
         },
         "links": {
             "edit": "<?php esc_html_e('Edit', 'engagemuse-insights'); ?>",
-            "related": "View Related",
-            "explanation": "Explanation",
-            "view": "View"
+            "explanation": "<?php esc_html_e('Explanation', 'engagemuse-insights'); ?>",
+            "view": "<?php esc_html_e('View', 'engagemuse-insights'); ?>"
+        },
+        "ariaLabels": {
+            "edit": "<?php
+            /* translators: 1: post title */
+            esc_html_e('Edit “%s”', 'engagemuse-insights'); ?>",
+            "explanation": "<?php
+            /* translators: 1: post title */
+            esc_html_e('Explanation for “%s”', 'engagemuse-insights'); ?>",
+            "view": "<?php
+            /* translators: 1: post title */
+            esc_html_e('View “%s”', 'engagemuse-insights'); ?>"
         },
         "classNames": {
-            "explanation": "do-link-explanation"
+            "explanation": "do-link-explanation",
+            "buttonLink": "button-link",
+            "infoIcon": "dashicons dashicons-info-outline"
         }
     },
     "CSV": {
@@ -101,11 +113,16 @@ ob_start();
             "status": "<?php esc_html_e('Post Status', 'engagemuse-insights'); ?>",
             "dimension": "<?php esc_html_e('Audience Dimension', 'engagemuse-insights'); ?>",
             "descriptor": "<?php esc_html_e('Descriptor', 'engagemuse-insights'); ?>",
-            "confidence": "<?php esc_html_e('Confidence Score 0-1', 'engagemuse-insights'); ?>"
+            "confidence": "<?php esc_html_e('Confidence Score 0-1', 'engagemuse-insights'); ?>",
+            "preferred": "<?php esc_html_e('Preferred', 'engagemuse-insights'); ?>"
+        },
+        "values": {
+            "yes": "<?php esc_html_e('Yes', 'engagemuse-insights'); ?>",
+            "no": "<?php esc_html_e('No', 'engagemuse-insights'); ?>"
         }
     }
 }
 <?php
-$EngageMuseInsightsJSON = ob_get_contents();
+$bushww_engagemuse_json = ob_get_contents();
 ob_end_clean();
-return $EngageMuseInsightsJSON;
+return $bushww_engagemuse_json;
